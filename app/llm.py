@@ -39,6 +39,17 @@ MULTIMODAL_MODELS = [
     "claude-3-opus-20240229",
     "claude-3-sonnet-20240229",
     "claude-3-haiku-20240307",
+    # Groq multimodal models (add more as Groq expands their offerings)
+    "llava-v1.5-7b-4096-preview",
+]
+
+# Groq model definitions - add more models as Groq expands their catalog
+GROQ_MODELS = [
+    "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
+    "mixtral-8x7b-32768",
+    "gemma2-9b-it",
+    "whisper-large-v3",
 ]
 
 
@@ -211,8 +222,10 @@ class LLM:
                 self.tokenizer = tiktoken.encoding_for_model(self.model)
             except KeyError:
                 # If the model is not in tiktoken's presets, use cl100k_base as default
+                # This is especially relevant for Groq models
                 self.tokenizer = tiktoken.get_encoding("cl100k_base")
 
+            # Initialize the appropriate client based on API type
             if self.api_type == "azure":
                 self.client = AsyncAzureOpenAI(
                     base_url=self.base_url,
@@ -221,7 +234,14 @@ class LLM:
                 )
             elif self.api_type == "aws":
                 self.client = BedrockClient()
+            elif self.api_type == "groq":
+                # Groq uses OpenAI-compatible API
+                self.client = AsyncOpenAI(
+                    api_key=self.api_key,
+                    base_url=self.base_url or "https://api.groq.com/openai/v1",
+                )
             else:
+                # Default to OpenAI
                 self.client = AsyncOpenAI(api_key=self.api_key, base_url=self.base_url)
 
             self.token_counter = TokenCounter(self.tokenizer)
@@ -262,6 +282,28 @@ class LLM:
             return f"Request may exceed input token limit (Current: {self.total_input_tokens}, Needed: {input_tokens}, Max: {self.max_input_tokens})"
 
         return "Token limit exceeded"
+
+    def _is_groq_model(self) -> bool:
+        """Check if the current model is a Groq model"""
+        return self.api_type == "groq" or self.model in GROQ_MODELS
+
+    def _supports_streaming(self) -> bool:
+        """Check if the current model/provider supports streaming"""
+        # Most providers support streaming, but you can add exceptions here
+        return True
+
+    def _supports_tools(self) -> bool:
+        """Check if the current model/provider supports function calling/tools"""
+        # Groq supports tools for most models, but you might want to be more specific
+        if self._is_groq_model():
+            # Add specific Groq models that support tools
+            groq_tool_models = [
+                "llama-3.1-8b-instant",
+                "gemma2-9b-it",
+                "llama-3.3-70b-versatile",
+            ]
+            return self.model in groq_tool_models
+        return True  # Most other providers support tools
 
     @staticmethod
     def format_messages(
@@ -387,6 +429,11 @@ class LLM:
             # Check if the model supports images
             supports_images = self.model in MULTIMODAL_MODELS
 
+            # Check if streaming is supported and requested
+            if stream and not self._supports_streaming():
+                logger.warning(f"Streaming not supported for {self.model}, disabling")
+                stream = False
+
             # Format system and user messages with image support check
             if system_msgs:
                 system_msgs = self.format_messages(system_msgs, supports_images)
@@ -408,13 +455,22 @@ class LLM:
                 "messages": messages,
             }
 
+            # Handle model-specific parameters
             if self.model in REASONING_MODELS:
                 params["max_completion_tokens"] = self.max_tokens
             else:
                 params["max_tokens"] = self.max_tokens
+                # Only set temperature if not a reasoning model
                 params["temperature"] = (
                     temperature if temperature is not None else self.temperature
                 )
+
+            # Special handling for Groq models
+            if self._is_groq_model():
+                # Groq might have specific parameter requirements
+                # Ensure temperature is within Groq's acceptable range (0.0 to 2.0)
+                if "temperature" in params:
+                    params["temperature"] = max(0.0, min(2.0, params["temperature"]))
 
             if not stream:
                 # Non-streaming request
@@ -426,13 +482,18 @@ class LLM:
                     raise ValueError("Empty or invalid response from LLM")
 
                 # Update token counts
-                self.update_token_count(
-                    response.usage.prompt_tokens, response.usage.completion_tokens
-                )
+                if response.usage:
+                    self.update_token_count(
+                        response.usage.prompt_tokens, response.usage.completion_tokens
+                    )
+                else:
+                    # Fallback for providers that don't return usage info
+                    self.update_token_count(input_tokens)
 
                 return response.choices[0].message.content
 
-            # Streaming request, For streaming, update estimated token count before making the request
+            # Streaming request
+            # For streaming, update estimated token count before making the request
             self.update_token_count(input_tokens)
 
             response = await self.client.chat.completions.create(**params, stream=True)
@@ -440,17 +501,18 @@ class LLM:
             collected_messages = []
             completion_text = ""
             async for chunk in response:
-                chunk_message = chunk.choices[0].delta.content or ""
-                collected_messages.append(chunk_message)
-                completion_text += chunk_message
-                print(chunk_message, end="", flush=True)
+                if chunk.choices and chunk.choices[0].delta.content:
+                    chunk_message = chunk.choices[0].delta.content
+                    collected_messages.append(chunk_message)
+                    completion_text += chunk_message
+                    print(chunk_message, end="", flush=True)
 
             print()  # Newline after streaming
             full_response = "".join(collected_messages).strip()
             if not full_response:
                 raise ValueError("Empty response from streaming LLM")
 
-            # estimate completion tokens for streaming response
+            # Estimate completion tokens for streaming response
             completion_tokens = self.count_tokens(completion_text)
             logger.info(
                 f"Estimated completion tokens for streaming response: {completion_tokens}"
@@ -520,6 +582,11 @@ class LLM:
                     f"Model {self.model} does not support images. Use a model from {MULTIMODAL_MODELS}"
                 )
 
+            # Check if streaming is supported and requested
+            if stream and not self._supports_streaming():
+                logger.warning(f"Streaming not supported for {self.model}, disabling")
+                stream = False
+
             # Format messages with image support
             formatted_messages = self.format_messages(messages, supports_images=True)
 
@@ -537,9 +604,7 @@ class LLM:
             multimodal_content = (
                 [{"type": "text", "text": content}]
                 if isinstance(content, str)
-                else content
-                if isinstance(content, list)
-                else []
+                else content if isinstance(content, list) else []
             )
 
             # Add images to content
@@ -588,6 +653,12 @@ class LLM:
                     temperature if temperature is not None else self.temperature
                 )
 
+            # Special handling for Groq models
+            if self._is_groq_model():
+                # Groq might have specific parameter requirements
+                if "temperature" in params:
+                    params["temperature"] = max(0.0, min(2.0, params["temperature"]))
+
             # Handle non-streaming request
             if not stream:
                 response = await self.client.chat.completions.create(**params)
@@ -595,7 +666,13 @@ class LLM:
                 if not response.choices or not response.choices[0].message.content:
                     raise ValueError("Empty or invalid response from LLM")
 
-                self.update_token_count(response.usage.prompt_tokens)
+                if response.usage:
+                    self.update_token_count(
+                        response.usage.prompt_tokens, response.usage.completion_tokens
+                    )
+                else:
+                    self.update_token_count(input_tokens)
+
                 return response.choices[0].message.content
 
             # Handle streaming request
@@ -604,9 +681,10 @@ class LLM:
 
             collected_messages = []
             async for chunk in response:
-                chunk_message = chunk.choices[0].delta.content or ""
-                collected_messages.append(chunk_message)
-                print(chunk_message, end="", flush=True)
+                if chunk.choices and chunk.choices[0].delta.content:
+                    chunk_message = chunk.choices[0].delta.content
+                    collected_messages.append(chunk_message)
+                    print(chunk_message, end="", flush=True)
 
             print()  # Newline after streaming
             full_response = "".join(collected_messages).strip()
@@ -672,7 +750,14 @@ class LLM:
             OpenAIError: If API call fails after retries
             Exception: For unexpected errors
         """
+
         try:
+            # Check if the model supports tools
+            if tools and not self._supports_tools():
+                raise ValueError(
+                    f"Model {self.model} does not support function calling/tools"
+                )
+
             # Validate tool_choice
             if tool_choice not in TOOL_CHOICE_VALUES:
                 raise ValueError(f"Invalid tool_choice: {tool_choice}")
@@ -728,7 +813,14 @@ class LLM:
                     temperature if temperature is not None else self.temperature
                 )
 
+            # Special handling for Groq models
+            if self._is_groq_model():
+                # Groq might have specific parameter requirements
+                if "temperature" in params:
+                    params["temperature"] = max(0.0, min(2.0, params["temperature"]))
+
             params["stream"] = False  # Always use non-streaming for tool requests
+
             response: ChatCompletion = await self.client.chat.completions.create(
                 **params
             )
